@@ -209,17 +209,30 @@ class BlockPool:
         Returns:
             The cached blocks if exists, or None.
         """
-        cached_blocks = []
-        for group_id in kv_cache_group_ids:
+        # Fast path: single KV cache group (the common case) avoids
+        # loop overhead and list append.
+        if len(kv_cache_group_ids) == 1:
             block_hash_with_group_id = make_block_hash_with_group_id(
-                block_hash, group_id
+                block_hash, kv_cache_group_ids[0]
             )
             block = self.cached_block_hash_to_block.get_one_block(
                 block_hash_with_group_id
             )
-            if not block:
+            return [block] if block else None
+
+        cached_blocks: list[KVCacheBlock] = []
+        cache_get = self.cached_block_hash_to_block._cache.get
+        for group_id in kv_cache_group_ids:
+            block_hash_with_group_id = make_block_hash_with_group_id(
+                block_hash, group_id
+            )
+            entry = cache_get(block_hash_with_group_id)
+            if entry is None:
                 return None
-            cached_blocks.append(block)
+            if isinstance(entry, KVCacheBlock):
+                cached_blocks.append(entry)
+            else:
+                cached_blocks.append(next(iter(entry.values())))
         return cached_blocks
 
     def cache_full_blocks(
@@ -316,17 +329,24 @@ class BlockPool:
             # Skip null/masked-out blocks to match the length of new_hashes.
             extra_keys_list: list[tuple[Any, ...] | None] = []
             curr_mm_idx = 0
-            for i in range(num_cached_blocks, num_full_blocks):
-                if blocks[i].is_null:
-                    continue
-                if block_mask is not None and not block_mask[i - num_cached_blocks]:
-                    continue
-                block_start = i * block_size
-                block_end = block_start + block_size
-                extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-                    request, block_start, block_end, curr_mm_idx
-                )
-                extra_keys_list.append(extra_keys)
+            # Fast path: for pure text requests without LoRA, cache_salt,
+            # or prompt_embeds, every call returns None — skip the loop.
+            has_extra_keys = (
+                request.mm_features or request.lora_request
+                or request.cache_salt or request.prompt_embeds is not None
+            )
+            if has_extra_keys:
+                for i in range(num_cached_blocks, num_full_blocks):
+                    if blocks[i].is_null:
+                        continue
+                    if block_mask is not None and not block_mask[i - num_cached_blocks]:
+                        continue
+                    block_start = i * block_size
+                    block_end = block_start + block_size
+                    extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
+                        request, block_start, block_end, curr_mm_idx
+                    )
+                    extra_keys_list.append(extra_keys)
 
             self.kv_event_queue.append(
                 self._build_block_stored_event(
@@ -400,14 +420,21 @@ class BlockPool:
         cached_hashes: list[ExternalBlockHash] = []
         extra_keys_list: list[tuple[Any, ...] | None] = []
         curr_mm_idx = 0
+        # Fast path: for pure text requests without LoRA, cache_salt,
+        # or prompt_embeds, every call returns None — skip extra_keys.
+        has_extra_keys = (
+            request.mm_features or request.lora_request
+            or request.cache_salt or request.prompt_embeds is not None
+        )
         for i in range(num_cached_blocks):
             block_start = i * block_size
             block_end = block_start + block_size
             cached_hashes.append(maybe_convert_block_hash(block_hashes[i]))
-            extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-                request, block_start, block_end, curr_mm_idx
-            )
-            extra_keys_list.append(extra_keys)
+            if has_extra_keys:
+                extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
+                    request, block_start, block_end, curr_mm_idx
+                )
+                extra_keys_list.append(extra_keys)
 
         if not cached_hashes:
             return
