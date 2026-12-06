@@ -600,8 +600,12 @@ def generate_block_hash_extra_keys(
     # Fast path: pure text request without LoRA, cache_salt, or prompt_embeds.
     # This is the dominant case in production workloads and avoids four
     # function calls plus multiple list allocations.
-    if (not request.mm_features and not request.lora_request
-            and not request.cache_salt and request.prompt_embeds is None):
+    if (
+        not request.mm_features
+        and not request.lora_request
+        and not request.cache_salt
+        and request.prompt_embeds is None
+    ):
         return None, start_mm_idx
 
     mm_extra_keys: list[Any]
